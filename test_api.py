@@ -37,6 +37,7 @@ def fake_whisper(monkeypatch):
     monkeypatch.setattr(
         transcriber, "transcribe", lambda audio, lang, words: FAKE_RESULT
     )
+    monkeypatch.setattr(transcriber, "get_whisper_model", lambda: "fake model")
 
 
 def test_health():
@@ -71,3 +72,37 @@ def test_empty_file_is_rejected():
 def test_non_audio_file_is_rejected():
     files = {"file": ("notes.txt", b"this is not audio", "text/plain")}
     assert client.post("/transcribe", files=files).status_code == 400
+
+
+def test_other_formats_are_converted_with_ffmpeg(tmp_path):
+    """M4A (AAC), a typical phone recording, is read through the ffmpeg fallback."""
+    import subprocess
+
+    import imageio_ffmpeg
+
+    wav = tmp_path / "clip.wav"
+    m4a = tmp_path / "clip.m4a"
+    wav.write_bytes(make_wav(1, rate=44100))
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-i", str(wav), str(m4a)],
+        check=True,
+    )
+    audio = transcriber.load_audio(m4a.read_bytes())
+    assert abs(len(audio) - 16000) < 1000  # about 1 second at 16 kHz (AAC adds a little padding)
+
+
+def test_end_times_never_pass_the_audio_length():
+    """The fake segment ends at 1.5 s; with 1 second of audio it must be cut to 1.0."""
+    files = {"file": ("clip.wav", make_wav(1), "audio/wav")}
+    body = client.post("/transcribe", params={"word_timestamps": True}, files=files).json()
+    assert body["segments"][0]["end"] == 1.0
+    assert body["segments"][0]["words"][0]["end"] <= 1.0
+
+
+def test_model_loading_is_timed_separately():
+    """The answer splits the time into model loading and transcription."""
+    files = {"file": ("clip.wav", make_wav(1), "audio/wav")}
+    body = client.post("/transcribe", files=files).json()
+    assert body["model_load_seconds"] >= 0
+    parts = body["model_load_seconds"] + body["processing_seconds"]
+    assert abs(body["total_seconds"] - parts) <= 0.011  # allow for rounding
